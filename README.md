@@ -1,12 +1,30 @@
-# YuE2-3B ROCm Accelerator (AMD Radeon PRO V620 / RDNA2 `gfx1030`)
+# ROCm Music Studio — Wave32 HIP Accelerator (AMD Radeon PRO V620 / RDNA2 `gfx1030`)
 
-Custom Wave32 HIP C++ kernels, FP16 NAR flow-matching runtime, Suno-inspired Studio Web UI, REST API, and MCP server for [`m-a-p/YuE2-3B`](https://huggingface.co/m-a-p/YuE2-3B) + [`m-a-p/YuE2-Vae`](https://huggingface.co/m-a-p/YuE2-Vae) on AMD ROCm GPUs.
+Custom Wave32 HIP C++ megakernels, native FP16 / W4A16 runtimes, gapless live audio streaming, Suno-inspired Studio Web UI, REST API, and MCP server for **multiple open-weight music foundation models** on AMD ROCm GPUs:
 
-Generates a full **120-second 48 kHz stereo song in 25.4 seconds** (**25.1× faster** than stock PyTorch BF16, **4.72× faster than realtime**) on a single AMD Radeon PRO V620 (32 GB).
+- **[`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)** — Looped Qwen3.5 2B LM (32 logical visits, GatedDeltaNet + GQA-4 + OrthoInj) + 2B Bidirectional Hybrid DiT + EAR-VAE2 spectral decoder, **8.12 GB VRAM**, **176 tok/s LM**, **live gapless streaming** while generating, and **native instrumentals** (no LoRA required).
+- **[`m-a-p/YuE2-3B`](https://huggingface.co/m-a-p/YuE2-3B) + [`m-a-p/YuE2-Vae`](https://huggingface.co/m-a-p/YuE2-Vae)** — Generates a full **120-second 48 kHz stereo song in 25.4 seconds** (**25.1× faster** than stock PyTorch BF16, **4.72× faster than realtime**) on a single AMD Radeon PRO V620 (32 GB).
 
 ---
 
-## Audio Samples (Generated on V620)
+## ACE-Music-V1-Flash Megakernels & Benchmarks (`gfx1030` · 48 kHz Stereo)
+
+Built in [ace_flash_kernels.hip](ace_flash_kernels.hip) (14 headerless Wave32 HIP C++ kernels JIT-compiled directly to `gfx1030` HSACO via PyTorch's bundled `libhiprtc.so` — no `hipcc` required!), [ace_flash_launcher.cpp](ace_flash_launcher.cpp), [ace_flash_ops.py](ace_flash_ops.py), and [ace_flash_v620.py](ace_flash_v620.py) (zero `transformers` 5.x dependency):
+
+1. **In-Register Bidirectional GatedDeltaNet Sequence Scan (`gdn_conv_delta_seq_fp16_kernel`)**: Fuses depthwise causal `conv1d(k=4)` + `SiLU` + forward/reverse scan + Q/K L2 norm + exact FP32 Gated Delta Rule with the `[128, 8]` state per block kept entirely in VGPRs (zero state HBM traffic) + optional Refiner Q & final prefill state. Runs **18 GDN layers @ S=1024 in 69.55 ms** (`3.86 ms/layer`, `cos = 1.000000`, `max_abs = 0.00000`).
+2. **Fused GDN Decode + GatedRMSNorm + W4A16 GEMV (`gdn_conv1d_update`, `gdn_delta_decode`, `gemv_w4a16_gated_rmsnorm_resid`)**: Single-token decode across 24 GDN visits + 8 Full-Attention visits + Looped Transformer `OrthoInj` boundary (`loop_proj_scale`, `loop_orthoinj`) + sliced W8A16 music `lm_head` hits **175–209 tok/s** (**7–8× faster than realtime**).
+3. **Qwen3.5 Full-Attention (`qwen35_decode_qkv_prep`, `flash_decode_gqa4_d256_stage1`, `gemv_w4a16_gated_o_from_splits`)**: Fuses Q/K zero-centered RMSNorm, 25% partial half-split RoPE (`rotary_dim=64`), `sigmoid(gate)`, GQA-4 `D=256` Split-KV FlashDecode, and W4A16 `o_proj` + residual.
+4. **EAR-VAE2 Spectral Decoder (`snake_beta_1d_fp16`, `snake_beta_2d_fp16`)**: FP16 spectral decoder with fused Wave32 SnakeBeta activations, suffix-only streaming decode, and FP32 centered iSTFT.
+5. **Gapless Live Streaming**: Interleaves DiT + EAR-VAE2 windows (`256` frames first chunk, then every `512` frames with `16`-frame linear crossfades) right during LM generation, streaming 48 kHz stereo PCM into the Studio's Web Audio player with a 3s initial safety buffer and seamless handoff to the seekable FLAC player on completion.
+
+| Run (ACE-Music-V1-Flash · V620 · 8.12 GB VRAM) | Audio Length | Plan + ABC | Music LM | 2B DiT (AB3) | EAR-VAE2 | **Total E2E** |
+|---|---:|---:|---:|---:|---:|---:|
+| Full Vocal + ABC (`15 ab3` / 16 NFE) | `43.15s` | `3.13s + 4.24s` (148 tok/s) | `6.16s` (**175.2 tok/s**) | `6.63s` (2 win) | `7.78s` | **28.09s** (`1.54× RT`) |
+| Streaming Instrumental (`cot="off"`, `10 ab3`) | `34.99s` | — | **176 tok/s** | 3 streaming chunks | suffix-only | **22.53s** (`1.55× RT`, first audio 11.8s early) |
+
+---
+
+## YuE2-3B Audio Samples (Generated on V620)
 
 > **[▶ Open the Interactive Web Audio Player](https://franktheglock.github.io/yue2-rocm-v620/)** — stream all 6 full-length 48 kHz stereo tracks directly in your browser (no download required).
 
@@ -90,7 +108,8 @@ These features need extra weights. The Studio shows a **Download** button wherev
 
 | Feature | Folder | Hugging Face repo | Size | License |
 |---|---|---|---|---|
-| Instrumental mode | `YuE2-Inst-LoRA/` | [`Mothersuperior/YuE2-instrumental-cot-full-loras`](https://huggingface.co/Mothersuperior/YuE2-instrumental-cot-full-loras) (bf16 file only) | 0.14 GB | CC BY-NC 4.0 |
+| **ACE-Music V1 Flash** | `ACE-Music-V1-Flash/` | [`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) (`lm/`, `dit/`, `decoder/`) | 10.6 GB | ACE Music Community License |
+| Instrumental mode (YuE2) | `YuE2-Inst-LoRA/` | [`Mothersuperior/YuE2-instrumental-cot-full-loras`](https://huggingface.co/Mothersuperior/YuE2-instrumental-cot-full-loras) (bf16 file only) | 0.14 GB | CC BY-NC 4.0 |
 | Derive Style Prompt | `music-flamingo-2601-hf/` | [`nvidia/music-flamingo-2601-hf`](https://huggingface.co/nvidia/music-flamingo-2601-hf) | 16.5 GB | NVIDIA OneWay Noncommercial |
 | Cover score (ABC + structure) | `SheetSage2/` + `MERT-v2-FullSong/` | [`m-a-p/SheetSage2`](https://huggingface.co/m-a-p/SheetSage2) + [`m-a-p/MERT-v2-FullSong`](https://huggingface.co/m-a-p/MERT-v2-FullSong) | 2.8 GB | CC BY-NC 4.0 |
 | Lyrics extraction | `parakeet-tdt-0.6b-v3/` | [`nvidia/parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (skip `*.nemo`, `*.gguf`) | 2.5 GB | CC BY 4.0 |

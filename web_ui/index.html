@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="theme-color" content="#0b0b0c" />
-<title>YuE2 — Music Studio</title>
+<title>ROCm Music Studio — V620</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -1243,7 +1243,7 @@
 <header class="mheader">
   <div class="mheader-top">
     <div class="mheader-brand">
-      <span class="brand-word">YuE2</span>
+      <span class="brand-word">Studio</span>
       <span class="brand-sub">Studio</span>
     </div>
     <div class="hw-status" id="hwStatusMobile">
@@ -1272,7 +1272,7 @@
   <aside class="composer">
     <div class="brand-bar">
       <div class="brand">
-        <span class="brand-word">YuE2</span>
+        <span class="brand-word">Studio</span>
         <span class="brand-sub">Studio</span>
       </div>
       <div class="hw-status" id="hwStatus">
@@ -1282,6 +1282,17 @@
     </div>
 
     <div class="composer-body">
+      <div class="field" style="margin-bottom:10px">
+        <div class="field-row">
+          <label class="field-label">Music Model</label>
+          <span id="modelHint" style="font-size:0.69rem;color:var(--accent)">Wave32 HIP · V620</span>
+        </div>
+        <div class="segmented" id="modelCtrl" role="group" aria-label="Music model">
+          <button type="button" class="seg active" data-val="ace-flash" onclick="setMusicModel('ace-flash')">⚡ ACE-Music V1 Flash</button>
+          <button type="button" class="seg" data-val="yue2" onclick="setMusicModel('yue2')">YuE2-3B</button>
+        </div>
+      </div>
+
       <div class="segmented" role="group" aria-label="Composer mode" style="margin-bottom:12px">
         <button type="button" class="seg active" id="modeManualBtn" data-val="manual" onclick="setComposerMode('manual')">Manual</button>
         <button type="button" class="seg" id="modeDescribeBtn" data-val="describe" onclick="setComposerMode('describe')">✨ Describe</button>
@@ -1439,19 +1450,19 @@ Living for the music that our hands have made</textarea>
         <div>
           <div class="field-row"><label class="field-label" for="odeMethod">Solver</label></div>
           <select id="odeMethod" onchange="updateNfe()">
-            <option value="midpoint" selected>Midpoint</option>
+            <option value="ab3" selected>AB3 (Flash)</option>
+            <option value="midpoint">Midpoint</option>
             <option value="euler">Euler</option>
           </select>
         </div>
       </div>
 
       <div class="field" style="margin-top:-8px">
-        <div class="pill-row">
-          <button type="button" class="pill" onclick="setOde(5,'midpoint')">5 mid</button>
-          <button type="button" class="pill" onclick="setOde(8,'midpoint')">8 mid</button>
-          <button type="button" class="pill" onclick="setOde(12,'midpoint')">12 mid</button>
-          <button type="button" class="pill" onclick="setOde(32,'midpoint')">32 mid (ref)</button>
+        <div class="pill-row" id="odePresetsRow">
+          <button type="button" class="pill" onclick="setOde(10,'ab3')">10 ab3</button>
+          <button type="button" class="pill" onclick="setOde(15,'ab3')">15 ab3 (ref)</button>
           <button type="button" class="pill" onclick="setOde(16,'euler')">16 euler</button>
+          <button type="button" class="pill" onclick="setOde(8,'midpoint')">8 mid</button>
         </div>
       </div>
 
@@ -1701,7 +1712,7 @@ Living for the music that our hands have made</textarea>
         <div class="modal-field">
           <label style="display:inline-flex;align-items:center;gap:7px;font-size:0.8rem;color:var(--ink-secondary);cursor:pointer">
             <input id="setYieldOn" type="checkbox" style="width:auto;accent-color:var(--accent)" />
-            Free YuE2's VRAM when the router loads a model (reloads in ~4s on next song)
+            Free Studio VRAM when the router loads a model (reloads in ~4–8s on next song)
           </label>
         </div>
         <div class="modal-field">
@@ -1750,7 +1761,7 @@ Living for the music that our hands have made</textarea>
   </div>
 </div>
 
-<audio id="audioEl" crossorigin="anonymous"></audio>
+<audio id="audioEl" crossorigin="anonymous" playsinline webkit-playsinline preload="auto"></audio>
 
 <script>
 const audio = document.getElementById('audioEl');
@@ -1765,6 +1776,7 @@ let composeSession = 'compose-' + Math.random().toString(36).slice(2, 10);
 let composerMode = 'manual';
 let currentIdx = -1;
 let selectedIdx = -1;
+let selectedModel = 'ace-flash';
 let cotMode = 'full';
 let isInstrumental = false;
 let stashedVocalLyrics = '';
@@ -1783,7 +1795,16 @@ let audioCtx = null, analyser = null, freqData = null;
 const vizCanvas = document.getElementById('vizCanvas');
 const vctx = vizCanvas.getContext('2d');
 
+// iOS/iPadOS suspends AudioContexts when the page is backgrounded or the screen
+// locks. Routing the <audio> element through WebAudio (createMediaElementSource)
+// would then silence playback, so on iOS we leave the element un-routed and draw
+// a synthetic visualizer instead. This lets music keep playing in the background.
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let vizStarted = false;
+
 function initAudioViz() {
+  if (IS_IOS) { if (!vizStarted) { vizStarted = true; drawViz(); } return; }
   if (audioCtx) return;
   try {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -1794,6 +1815,7 @@ function initAudioViz() {
     src.connect(analyser);
     analyser.connect(audioCtx.destination);
     freqData = new Uint8Array(analyser.frequencyBinCount);
+    vizStarted = true;
     drawViz();
   } catch {}
 }
@@ -1810,6 +1832,17 @@ function drawViz() {
     for (let i = 0; i < bars; i++) {
       const val = freqData[i + 1] / 255;
       const bh = Math.max(4, val * (h - 6));
+      vctx.fillStyle = i < 6 ? '#f59e0b' : 'rgba(242,239,233,0.45)';
+      vctx.fillRect(i * (bw + gap), h - bh, bw, bh);
+    }
+  } else if (!audio.paused) {
+    // Synthetic bars (iOS, where we avoid the WebAudio graph)
+    const t = performance.now() / 1000;
+    for (let i = 0; i < bars; i++) {
+      const env = 1 - i / (bars * 1.3);
+      const val = env * (0.35 + 0.3 * Math.sin(t * (3 + i * 0.37) + i * 1.7) +
+                         0.2 * Math.sin(t * (5.1 + i * 0.23) + i));
+      const bh = Math.max(4, Math.max(0, val) * (h - 6));
       vctx.fillStyle = i < 6 ? '#f59e0b' : 'rgba(242,239,233,0.45)';
       vctx.fillRect(i * (bw + gap), h - bh, bw, bh);
     }
@@ -1882,10 +1915,54 @@ function toggleAutoDur() {
   sl.style.opacity = auto ? '0.35' : '1';
   updateDur();
 }
+function setMusicModel(val) {
+  selectedModel = val === 'ace-flash' ? 'ace-flash' : 'yue2';
+  document.querySelectorAll('#modelCtrl .seg').forEach(b => b.classList.toggle('active', b.dataset.val === selectedModel));
+  const hint = document.getElementById('modelHint');
+  const presets = document.getElementById('odePresetsRow');
+  const melodyBtn = document.querySelector('#cotCtrl .seg[data-val="melody"]');
+  if (selectedModel === 'ace-flash') {
+    if (hint) hint.textContent = 'Looped Qwen3.5 + 2B DiT · 48kHz';
+    if (melodyBtn) melodyBtn.style.display = 'none';
+    if (cotMode === 'melody') setCot('full');
+    setOde(15, 'ab3');
+    if (presets) presets.innerHTML = `
+      <button type="button" class="pill" onclick="setOde(8,'ab3')">8 ab3 (fast)</button>
+      <button type="button" class="pill" onclick="setOde(15,'ab3')">15 ab3 (default)</button>
+      <button type="button" class="pill" onclick="setOde(16,'euler')">16 euler</button>
+      <button type="button" class="pill" onclick="setOde(32,'euler')">32 euler</button>
+    `;
+  } else {
+    if (hint) hint.textContent = 'YuE2-3B W4A16 · Oobleck VAE';
+    if (melodyBtn) melodyBtn.style.display = '';
+    setOde(8, 'midpoint');
+    if (presets) presets.innerHTML = `
+      <button type="button" class="pill" onclick="setOde(5,'midpoint')">5 mid</button>
+      <button type="button" class="pill" onclick="setOde(8,'midpoint')">8 mid</button>
+      <button type="button" class="pill" onclick="setOde(12,'midpoint')">12 mid</button>
+      <button type="button" class="pill" onclick="setOde(32,'midpoint')">32 mid (ref)</button>
+      <button type="button" class="pill" onclick="setOde(16,'euler')">16 euler</button>
+    `;
+  }
+  updateInstBadge();
+  setCot(cotMode);
+  renderModelBoxes();
+}
+function updateInstBadge() {
+  const loraBadge = document.getElementById('instLoraBadge');
+  if (!loraBadge) return;
+  if (selectedModel === 'ace-flash') {
+    loraBadge.textContent = 'Native';
+    loraBadge.style.display = 'inline-block';
+  } else {
+    loraBadge.textContent = 'LoRA';
+    loraBadge.style.display = studioCapabilities.inst_lora_available ? 'inline-block' : 'none';
+  }
+}
 function updateNfe() {
   const steps = Math.max(1, Math.min(64, Number(document.getElementById('odeSteps').value) || 8));
   const method = document.getElementById('odeMethod').value;
-  const nfe = method === 'midpoint' ? steps * 2 : steps;
+  const nfe = method === 'midpoint' ? steps * 2 : (method === 'ab3' ? steps + 1 : steps);
   document.getElementById('nfeHint').textContent = `${nfe} NFE`;
 }
 function setOde(steps, method) {
@@ -1898,9 +1975,13 @@ function setCot(val) {
   document.querySelectorAll('#cotCtrl .seg').forEach(b => b.classList.toggle('active', b.dataset.val === val));
   const hint = document.getElementById('cotHint');
   if (hint) {
-    hint.textContent = (isInstrumental && studioCapabilities.inst_lora_available)
-      ? (val === 'full' ? 'Instrumental LoRA · Chords + Melody recommended' : 'Instrumental LoRA active')
-      : '';
+    if (isInstrumental && selectedModel === 'ace-flash') {
+      hint.textContent = 'Native instrumental · [Instrumental] + zxx';
+    } else if (isInstrumental && studioCapabilities.inst_lora_available) {
+      hint.textContent = val === 'full' ? 'Instrumental LoRA · Chords + Melody recommended' : 'Instrumental LoRA active';
+    } else {
+      hint.textContent = '';
+    }
   }
 }
 const VOCAL_LYRICS_PILLS = `
@@ -2060,8 +2141,7 @@ async function fetchHealth() {
     document.getElementById('hwStatus').innerHTML = html;
     const mobile = document.getElementById('hwStatusMobile');
     if (mobile) mobile.innerHTML = html;
-    const loraBadge = document.getElementById('instLoraBadge');
-    if (loraBadge) loraBadge.style.display = r.inst_lora_available ? 'inline-block' : 'none';
+    updateInstBadge();
     const audioHint = document.getElementById('audioCapsHint');
     if (audioHint) {
       const parts = [];
@@ -2145,7 +2225,7 @@ function renderModelBox(boxId, keys, opts = {}) {
 function renderModelBoxes() {
   if (!Object.keys(modelState).length) return;
   renderModelBox('audioModelsBox', ['music_flamingo', 'sheetsage2', 'parakeet']);
-  if (isInstrumental) renderModelBox('instModelBox', ['inst_lora']);
+  if (isInstrumental && selectedModel !== 'ace-flash') renderModelBox('instModelBox', ['inst_lora']);
   else { const b = document.getElementById('instModelBox'); if (b) b.innerHTML = ''; }
   renderModelBox('settingsModelsBox', Object.keys(modelState), { all: true });
   const dirEl = document.getElementById('settingsModelsDir');
@@ -2169,6 +2249,8 @@ async function fetchSongs() {
   renderUserBar();
   renderSongs();
   if (selectedIdx === -1) selectFirstVisible();
+  const cur = songs[currentIdx];
+  if (cur && audio.src && mediaSessionKey.startsWith(`${cur.id}|`) && `${cur.id}|${cur.title}|${cur.cover_url || ''}` !== mediaSessionKey) updateMediaSession(cur);
 }
 
 async function fetchUsers() {
@@ -2408,7 +2490,7 @@ function renderAudioResult(res) {
     : '';
   const styleBlock = res.style ? `
     <div style="margin-bottom:10px">
-      <div class="field-row"><label class="field-label" for="extractedStyle">Derived YuE2 Style Prompt</label></div>
+      <div class="field-row"><label class="field-label" for="extractedStyle">Derived Style Prompt</label></div>
       <textarea id="extractedStyle" rows="3" style="font-size:0.8rem">${esc(res.style)}</textarea>
       ${res.description && res.description !== res.style ? `<div style="font-size:0.74rem;color:var(--ink-secondary);line-height:1.45;margin-top:6px">${esc(res.description)}</div>` : ''}
       <button type="button" class="btn-secondary" onclick="applyExtractedStyle()">Use Style in Composer</button>
@@ -2646,6 +2728,7 @@ function renderGeneratingCard(job) {
   const modeLabel = job.cot === 'full' ? 'Chords + Melody' : job.cot === 'melody' ? 'Melody' : 'Direct';
   const srcBadge = job.source === 'mcp' ? `<span class="src-badge">MCP</span>` : '';
   const instBadge = job.instrumental ? `<span class="src-badge inst">Inst</span>` : '';
+  const modelBadge = job.model === 'ace-flash' ? `<span class="src-badge">⚡ Flash</span>` : '';
   const statusPill = isErr
     ? `<span class="gen-pill err">${job.gpu_reset ? 'GPU Reset' : 'Failed'}</span>`
     : `<span class="gen-pill">${job.status === 'queued' ? 'Queued' : 'Generating'}</span>`;
@@ -2660,21 +2743,27 @@ function renderGeneratingCard(job) {
     : Number(job.elapsed_seconds || 0).toFixed(1);
   const titleText = job.title && job.title !== 'Untitled Track' ? job.title : 'Naming track...';
   const detailText = isErr ? (job.error || 'Generation failed') : (job.detail || job.stage || 'Starting...');
+  const chunks = job.stream_chunks || [];
+  const lastChunk = chunks.length ? chunks[chunks.length - 1] : null;
+  const isStreamingThis = liveStream.jobId === job.job_id && liveStream.playing;
+  const streamBtn = (!isErr && lastChunk)
+    ? `<button type="button" class="pill ${isStreamingThis ? 'active' : ''}" data-stream-btn="${job.job_id}" onclick="toggleLiveStream('${job.job_id}')" style="font-size:0.7rem;padding:2px 8px;margin-right:6px;border-color:var(--accent);color:var(--accent)">${isStreamingThis ? '⏹ Live' : '▶ Live'} ${lastChunk.committed_seconds.toFixed(0)}s</button>`
+    : `<span data-stream-slot="${job.job_id}"></span>`;
   const rightSlot = isErr
     ? `<button type="button" class="btn-icon danger" onclick="dismissJob('${job.job_id}')" title="Dismiss">&times;</button>`
-    : `<span class="gen-clock" data-job-clock="${job.job_id}">${elapsed}s</span>`;
+    : `${streamBtn}<span class="gen-clock" data-job-clock="${job.job_id}">${elapsed}s</span>`;
 
   return `
     <div class="track generating ${isErr ? 'is-error' : ''}" data-job-id="${job.job_id}">
-      <div class="sleeve">
+      <div class="sleeve" data-job-sleeve="${job.job_id}">
         ${sleeveInner}
         ${overlay}
       </div>
       <div class="t-meta">
-        <div class="t-title">${esc(titleText)} ${statusPill} ${srcBadge} ${instBadge}</div>
+        <div class="t-title"><span class="live-title-text">${esc(titleText)}</span> ${statusPill} ${modelBadge} ${srcBadge} ${instBadge}</div>
         <div class="t-style">${esc(job.style || '')}</div>
         <div class="t-sub">
-          <span class="hi">${esc(detailText)}</span>
+          <span class="hi live-detail-text">${esc(detailText)}</span>
           <span>${modeLabel}</span>
         </div>
       </div>
@@ -2724,6 +2813,7 @@ function renderSongs() {
     const modeLabel = s.cot === 'full' ? 'Chords + Melody' : s.cot === 'melody' ? 'Melody' : 'Direct';
     const srcBadge = s.source === 'mcp' ? `<span class="src-badge">MCP</span>` : '';
     const instBadge = s.instrumental ? `<span class="src-badge inst">Inst</span>` : '';
+    const modelBadge = s.model === 'ace-flash' ? `<span class="src-badge">⚡ Flash</span>` : '';
     return `
       <div class="track ${isSel ? 'selected' : ''} ${isPlaying ? 'playing' : ''} ${isNew ? 'just-added' : ''}" onclick="playIndex(${idx})">
         <div class="sleeve">
@@ -2731,7 +2821,7 @@ function renderSongs() {
           <div class="sleeve-overlay">${isPlaying ? ICON_PAUSE : ICON_PLAY}</div>
         </div>
         <div class="t-meta">
-          <div class="t-title">${esc(s.title)} ${srcBadge} ${instBadge}</div>
+          <div class="t-title">${esc(s.title)} ${modelBadge} ${srcBadge} ${instBadge}</div>
           <div class="t-style">${esc(s.style)}</div>
           <div class="t-sub">
             <span class="hi">${fmtTime(s.audio_seconds)}</span>
@@ -2797,7 +2887,7 @@ function selectInspector(idx) {
     <div class="sheet-section">
       <div class="sheet-section-head">
         <span class="sheet-section-title">Lyrics</span>
-        <button type="button" class="text-action" onclick="copyText(${idx}, 'lyrics')">Copy</button>
+        <button type="button" class="text-action" onclick="copyText(${idx}, 'lyrics', this)">Copy</button>
       </div>
       <div class="sheet-copy">${esc(s.lyrics)}</div>
     </div>
@@ -2805,7 +2895,7 @@ function selectInspector(idx) {
     <div class="sheet-section">
       <div class="sheet-section-head">
         <span class="sheet-section-title">ABC Score</span>
-        <button type="button" class="text-action" onclick="copyText(${idx}, 'abc')">Copy</button>
+        <button type="button" class="text-action" onclick="copyText(${idx}, 'abc', this)">Copy</button>
       </div>
       <div class="sheet-score">${esc(s.abc)}</div>
     </div>` : ''}
@@ -2840,9 +2930,57 @@ async function genCoverFor(songId) {
   await fetch(`/api/songs/${songId}/cover`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
 }
 
-function copyText(idx, key) {
+// navigator.clipboard only exists in secure contexts (HTTPS / localhost), so on a
+// LAN address like http://192.168.x.x it's undefined. Fall back to a hidden
+// textarea + execCommand('copy'), with the selection dance iOS Safari requires.
+function legacyCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;';
+  document.body.appendChild(ta);
+  const prevFocus = document.activeElement;
+  let ok = false;
+  try {
+    ta.contentEditable = 'true';
+    ta.readOnly = false;
+    const range = document.createRange();
+    range.selectNodeContents(ta);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy');
+    sel.removeAllRanges();
+  } catch {}
+  ta.remove();
+  try { prevFocus?.focus({ preventScroll: true }); } catch {}
+  return ok;
+}
+
+async function copyToClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch {}
+  }
+  return legacyCopy(text);
+}
+
+async function copyText(idx, key, btn) {
   const s = songs[idx];
-  if (s && s[key]) navigator.clipboard?.writeText(s[key]);
+  if (!s || !s[key]) return;
+  // Run the legacy path synchronously first when needed: iOS only allows
+  // execCommand('copy') inside the user gesture, before any await.
+  const ok = (navigator.clipboard && window.isSecureContext)
+    ? await copyToClipboard(s[key])
+    : legacyCopy(s[key]);
+  if (btn) {
+    const orig = btn.dataset.label || btn.textContent;
+    btn.dataset.label = orig;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => { btn.textContent = orig; }, 1500);
+  }
 }
 
 async function remixSong(songId) {
@@ -2862,6 +3000,7 @@ async function remixSong(songId) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      model: selectedModel,
       style,
       cot: src?.cot === 'off' ? 'full' : (src?.cot || 'full'),
       ode_steps: steps,
@@ -2901,6 +3040,7 @@ function remixWithScore(idx) {
 
 function playIndex(idx) {
   if (idx < 0 || idx >= songs.length) return;
+  stopLiveStream();
   selectInspector(idx);
   if (currentIdx === idx) { togglePlay(); return; }
   initAudioViz();
@@ -2908,7 +3048,8 @@ function playIndex(idx) {
   currentIdx = idx;
   const s = songs[idx];
   audio.src = s.audio_url;
-  audio.play();
+  audio.play().catch(() => {});
+  updateMediaSession(s);
   document.getElementById('pCover').innerHTML = coverHTML(s, false);
   document.getElementById('pTitle').textContent = s.title;
   document.getElementById('pSub').textContent = s.style;
@@ -2922,8 +3063,82 @@ function togglePlay() {
   if (!audio.src && songs.length) { playIndex(0); return; }
   initAudioViz();
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
-  if (audio.paused) audio.play(); else audio.pause();
+  if (audio.paused) audio.play().catch(() => {}); else audio.pause();
 }
+
+// Media Session: lock-screen / Control Center / headphone controls
+// Artwork: iOS Control Center / lock screen need raster images (no SVG), so
+// generated covers are passed as absolute PNG URLs and the fallback vinyl sleeve
+// is rasterized to a PNG data URL via canvas.
+const sleeveArtCache = new Map();
+function sleeveArtwork(s) {
+  const key = (s?.id || '') + (s?.title || '');
+  if (sleeveArtCache.has(key)) return Promise.resolve(sleeveArtCache.get(key));
+  return new Promise((resolve) => {
+    const size = 512;
+    const svg = sleeveSVG(key, false).replace('<svg ', `<svg width="${size}" height="${size}" `);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        c.getContext('2d').drawImage(img, 0, 0, size, size);
+        const url = c.toDataURL('image/png');
+        sleeveArtCache.set(key, url);
+        resolve(url);
+      } catch { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+}
+let mediaSessionKey = '';
+async function updateMediaSession(s) {
+  if (!('mediaSession' in navigator) || !s) return;
+  const key = `${s.id}|${s.title}|${s.cover_url || ''}`;
+  mediaSessionKey = key;
+  const base = { title: s.title || 'Untitled', artist: s.model === 'ace-flash' ? 'ACE-Music V1 Flash' : 'YuE2-3B', album: s.style || '' };
+  let artwork = [];
+  if (s.cover_url) {
+    const src = new URL(`${s.cover_url}?t=${Math.floor(s.created_at || 0)}`, location.href).href;
+    artwork = [{ src, sizes: '768x768', type: 'image/png' }];
+  } else {
+    // Set text immediately, then add the rasterized sleeve once it's ready.
+    try { navigator.mediaSession.metadata = new MediaMetadata(base); } catch {}
+    const url = await sleeveArtwork(s);
+    if (mediaSessionKey !== key) return; // track changed meanwhile
+    if (url) artwork = [{ src: url, sizes: '512x512', type: 'image/png' }];
+  }
+  try { navigator.mediaSession.metadata = new MediaMetadata({ ...base, artwork }); } catch {}
+}
+function updatePositionState() {
+  if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+  if (!isFinite(audio.duration) || audio.duration <= 0) return;
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: audio.duration,
+      playbackRate: audio.playbackRate || 1,
+      position: Math.min(audio.currentTime, audio.duration),
+    });
+  } catch {}
+}
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
+  set('play', () => { audio.play().catch(() => {}); });
+  set('pause', () => audio.pause());
+  set('previoustrack', () => prevSong());
+  set('nexttrack', () => nextSong());
+  set('seekbackward', (d) => { audio.currentTime = Math.max(0, audio.currentTime - (d.seekOffset || 10)); updatePositionState(); });
+  set('seekforward', (d) => { if (audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + (d.seekOffset || 10)); updatePositionState(); });
+  set('seekto', (d) => { if (d.seekTime != null) { audio.currentTime = d.seekTime; updatePositionState(); } });
+}
+audio.addEventListener('loadedmetadata', updatePositionState);
+audio.addEventListener('play', () => { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'; updatePositionState(); });
+audio.addEventListener('pause', () => { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'; });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && audioCtx && audioCtx.state === 'suspended' && !audio.paused) audioCtx.resume();
+});
 function prevSong() { if (songs.length) playIndex((currentIdx - 1 + songs.length) % songs.length); }
 function nextSong() { if (songs.length) playIndex((currentIdx + 1) % songs.length); }
 function seekTo(v) { if (audio.duration) audio.currentTime = (v / 100) * audio.duration; }
@@ -3264,6 +3479,7 @@ async function startGenerate() {
   const seedRaw = document.getElementById('seed').value.trim();
   const autoDur = document.getElementById('autoDur').checked;
   const payload = {
+    model: selectedModel,
     title: document.getElementById('title').value,
     style: styleVal,
     lyrics: lyricsVal,
@@ -3283,6 +3499,7 @@ async function startGenerate() {
   };
   const btn = document.getElementById('createBtn');
   btn.disabled = true;
+  if (selectedModel === 'ace-flash') ensureStreamAudioCtx();
   try {
     const res = await fetch('/api/generate', {
       method: 'POST',
@@ -3302,6 +3519,9 @@ async function startGenerate() {
       showCreateError(formatApiError(data, res.status));
       ensureClockTimer();
       return;
+    }
+    if (selectedModel === 'ace-flash' && data && data.job_id) {
+      liveStream.autoPlayJobId = data.job_id;
     }
     clearCreateError();
   } catch (err) {
@@ -3332,20 +3552,277 @@ function ensureClockTimer() {
   }
 }
 
+// ---- Gapless Web Audio Live Stream Player (ACE-Music V1 Flash streaming) ----
+const STREAM_INITIAL_BUFFER_MS = 3000;
+const liveStream = {
+  ctx: null,
+  jobId: null,
+  playing: false,
+  nextTime: 0,
+  startedAtCtxTime: null,
+  queuedIdx: -1,
+  sources: [],
+  pending: Promise.resolve(),
+  autoPlayJobId: null,
+  bufferingJobId: null,
+  bufferTimer: null,
+};
+
+function clearStreamBufferTimer() {
+  if (liveStream.bufferTimer) {
+    clearTimeout(liveStream.bufferTimer);
+    liveStream.bufferTimer = null;
+  }
+  const prevBuf = liveStream.bufferingJobId;
+  liveStream.bufferingJobId = null;
+  if (prevBuf) updateStreamButton(prevBuf);
+}
+
+function ensureStreamAudioCtx() {
+  if (!liveStream.ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) liveStream.ctx = new AC();
+  }
+  if (liveStream.ctx && liveStream.ctx.state === 'suspended') {
+    liveStream.ctx.resume().catch(() => {});
+  }
+  return liveStream.ctx;
+}
+
+function stopLiveStream() {
+  clearStreamBufferTimer();
+  liveStream.playing = false;
+  for (const s of liveStream.sources) {
+    try { s.stop(); } catch {}
+  }
+  liveStream.sources = [];
+  const prevId = liveStream.jobId;
+  liveStream.jobId = null;
+  liveStream.queuedIdx = -1;
+  liveStream.nextTime = 0;
+  liveStream.startedAtCtxTime = null;
+  if (prevId) updateStreamButton(prevId);
+}
+
+function updateStreamButton(jobId) {
+  const job = activeJobs.get(jobId);
+  if (!job) return;
+  const chunks = job.stream_chunks || [];
+  const last = chunks.length ? chunks[chunks.length - 1] : null;
+  if (!last) return;
+  const isPlaying = liveStream.jobId === jobId && liveStream.playing;
+  const isBuffering = liveStream.bufferingJobId === jobId;
+  const label = isPlaying
+    ? `⏹ Live ${last.committed_seconds.toFixed(0)}s`
+    : isBuffering
+      ? `⏳ Buffering…`
+      : `▶ Live ${last.committed_seconds.toFixed(0)}s`;
+  let btn = document.querySelector(`[data-stream-btn="${jobId}"]`);
+  if (!btn) {
+    const slot = document.querySelector(`[data-stream-slot="${jobId}"]`);
+    if (slot) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill';
+      btn.dataset.streamBtn = jobId;
+      btn.style.cssText = 'font-size:0.7rem;padding:2px 8px;margin-right:6px;border-color:var(--accent);color:var(--accent)';
+      btn.onclick = () => toggleLiveStream(jobId);
+      slot.replaceWith(btn);
+    }
+  }
+  if (btn) {
+    btn.textContent = label;
+    btn.classList.toggle('active', isPlaying || isBuffering);
+  }
+}
+
+function enqueueLiveChunks(jobId) {
+  const job = activeJobs.get(jobId);
+  if (!job || liveStream.jobId !== jobId || !liveStream.playing) return;
+  const chunks = job.stream_chunks || [];
+  const toQueue = chunks.filter(c => c.idx > liveStream.queuedIdx).sort((a, b) => a.idx - b.idx);
+  if (!toQueue.length) return;
+  const ctx = ensureStreamAudioCtx();
+  if (!ctx) return;
+  for (const chunk of toQueue) {
+    liveStream.queuedIdx = chunk.idx;
+    liveStream.pending = liveStream.pending.then(async () => {
+      if (liveStream.jobId !== jobId || !liveStream.playing) return;
+      const resp = await fetch(chunk.url);
+      if (!resp.ok) return;
+      const ab = await resp.arrayBuffer();
+      const buf = await ctx.decodeAudioData(ab);
+      if (liveStream.jobId !== jobId || !liveStream.playing) return;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime + 0.04;
+      const startAt = Math.max(now, liveStream.nextTime);
+      if (liveStream.startedAtCtxTime === null) {
+        liveStream.startedAtCtxTime = startAt;
+      }
+      src.start(startAt);
+      liveStream.nextTime = startAt + buf.duration;
+      liveStream.sources.push(src);
+      src.onended = () => {
+        liveStream.sources = liveStream.sources.filter(x => x !== src);
+        if (chunk.final && liveStream.sources.length === 0 && liveStream.jobId === jobId) {
+          stopLiveStream();
+        }
+      };
+    }).catch(() => {});
+  }
+}
+
+function toggleLiveStream(jobId) {
+  if (liveStream.jobId === jobId && liveStream.playing) {
+    stopLiveStream();
+    return;
+  }
+  stopLiveStream();
+  try { audio.pause(); } catch {}
+  ensureStreamAudioCtx();
+  liveStream.jobId = jobId;
+  liveStream.playing = true;
+  liveStream.queuedIdx = -1;
+  liveStream.nextTime = 0;
+  liveStream.startedAtCtxTime = null;
+  updateStreamButton(jobId);
+  enqueueLiveChunks(jobId);
+}
+
+function handoffStreamToPlayer(idx, jobId) {
+  if (idx < 0 || idx >= songs.length) return;
+  const s = songs[idx];
+  selectInspector(idx);
+  initAudioViz();
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  currentIdx = idx;
+  updateMediaSession(s);
+  document.getElementById('pCover').innerHTML = coverHTML(s, false);
+  document.getElementById('pTitle').textContent = s.title;
+  document.getElementById('pSub').textContent = s.style;
+  const dl = document.getElementById('pDownload');
+  dl.href = `/api/songs/${s.id}/download`;
+  dl.download = `${s.title || 'song'}.mp3`;
+  renderSongs();
+
+  let handedOff = false;
+  const finishHandoff = () => {
+    if (handedOff) return;
+    handedOff = true;
+    const pos = (liveStream.ctx && liveStream.startedAtCtxTime !== null)
+      ? Math.max(0, liveStream.ctx.currentTime - liveStream.startedAtCtxTime)
+      : 0;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (s.audio_seconds || 0);
+    const clamped = dur > 0.2 ? Math.min(pos, dur - 0.15) : pos;
+    const startAndSwap = () => {
+      audio.play().then(() => {
+        if (liveStream.jobId === jobId) stopLiveStream();
+        renderSongs();
+      }).catch(() => {
+        if (liveStream.jobId === jobId) stopLiveStream();
+      });
+    };
+    if (clamped > 0.05) {
+      audio.addEventListener('seeked', startAndSwap, { once: true });
+      try { audio.currentTime = clamped; } catch { startAndSwap(); }
+    } else {
+      startAndSwap();
+    }
+  };
+
+  audio.addEventListener('loadedmetadata', finishHandoff, { once: true });
+  audio.src = s.audio_url;
+  audio.load();
+}
+
+function handleAudioChunk(jobId, chunk) {
+  const job = activeJobs.get(jobId);
+  if (!job) return;
+  if (!job.stream_chunks) job.stream_chunks = [];
+  if (!job.stream_chunks.some(c => c.idx === chunk.idx)) {
+    job.stream_chunks.push(chunk);
+  }
+  updateStreamButton(jobId);
+  // Auto-start streaming on the first chunk for UI-initiated jobs after a 3s safety buffer!
+  if (chunk.idx === 0 && liveStream.autoPlayJobId === jobId && !liveStream.playing && !liveStream.bufferingJobId) {
+    liveStream.autoPlayJobId = null;
+    if (chunk.final) {
+      toggleLiveStream(jobId);
+    } else {
+      liveStream.bufferingJobId = jobId;
+      updateStreamButton(jobId);
+      liveStream.bufferTimer = setTimeout(() => {
+        liveStream.bufferTimer = null;
+        if (liveStream.bufferingJobId === jobId) {
+          liveStream.bufferingJobId = null;
+          if (activeJobs.has(jobId) && !liveStream.playing) {
+            toggleLiveStream(jobId);
+          }
+        }
+      }, STREAM_INITIAL_BUFFER_MS);
+    }
+  } else if (liveStream.jobId === jobId && liveStream.playing) {
+    enqueueLiveChunks(jobId);
+  }
+}
+
+function patchLiveJobCard(card, job, prev) {
+  const detailEl = card.querySelector('.live-detail-text');
+  if (detailEl) {
+    const txt = job.detail || job.stage || 'Starting...';
+    if (detailEl.textContent !== txt) detailEl.textContent = txt;
+  }
+  const progEl = card.querySelector('.track-prog-fill');
+  if (progEl) {
+    progEl.style.width = `${Math.max(4, job.progress || 5)}%`;
+  }
+  const pillEl = card.querySelector('.gen-pill');
+  if (pillEl && !pillEl.classList.contains('err')) {
+    const want = job.status === 'queued' ? 'Queued' : 'Generating';
+    if (pillEl.textContent !== want) pillEl.textContent = want;
+  }
+  if (job.title && job.title !== prev?.title) {
+    const titleEl = card.querySelector('.live-title-text');
+    if (titleEl) titleEl.textContent = job.title !== 'Untitled Track' ? job.title : 'Naming track...';
+  }
+  if (job.cover_url && job.cover_url !== prev?.cover_url) {
+    const sleeveEl = card.querySelector(`[data-job-sleeve="${job.job_id}"]`);
+    if (sleeveEl) {
+      sleeveEl.innerHTML = `<img class="cover-pop" src="${esc(job.cover_url)}?j=${job.job_id}" alt="${esc(job.title || 'Generating')}" /><div class="sleeve-gen-overlay"><span class="pulse-bars"><span></span><span></span><span></span></span></div>`;
+    }
+  }
+  updateStreamButton(job.job_id);
+}
+
 function showLiveJob(job) {
   if (!job || !job.job_id) return;
   if (job.status === 'done') {
     activeJobs.delete(job.job_id);
     ensureClockTimer();
-    renderSongs();
+    const existing = document.querySelector(`.track.generating[data-job-id="${job.job_id}"]`);
+    if (existing) existing.remove();
     return;
   }
   const prev = activeJobs.get(job.job_id);
   const clientStart = prev?._clientStartedAt && prev.status === job.status
     ? prev._clientStartedAt
     : Date.now() - (job.elapsed_seconds || 0) * 1000;
-  activeJobs.set(job.job_id, { ...job, _clientStartedAt: clientStart });
+  const merged = {
+    ...job,
+    stream_chunks: (job.stream_chunks && job.stream_chunks.length) ? job.stream_chunks : (prev?.stream_chunks || []),
+    _clientStartedAt: clientStart,
+  };
+  activeJobs.set(job.job_id, merged);
   ensureClockTimer();
+
+  // In-place DOM patch: NEVER re-render the whole song list on progress ticks!
+  const existing = document.querySelector(`.track.generating[data-job-id="${job.job_id}"]`);
+  if (existing && job.status !== 'error' && prev?.status !== 'error') {
+    patchLiveJobCard(existing, merged, prev);
+    return;
+  }
   renderSongs();
 }
 
@@ -3368,14 +3845,22 @@ function connectEventStream() {
     const { job } = JSON.parse(e.data);
     showLiveJob(job);
   });
+  es.addEventListener('audio_chunk', (e) => {
+    const { job_id, chunk } = JSON.parse(e.data);
+    handleAudioChunk(job_id, chunk);
+  });
   es.addEventListener('song_added', (e) => {
     const { song } = JSON.parse(e.data);
+    const wasStreamingThis = liveStream.jobId === song.id && liveStream.playing;
+    const wasBufferingThis = liveStream.bufferingJobId === song.id;
+    if (wasBufferingThis) clearStreamBufferTimer();
     activeJobs.delete(song.id);
     ensureClockTimer();
     song.user_id = song.user_id || 'default';
     song.workspace_id = song.workspace_id || 'default';
     song.folder_id = song.folder_id || null;
     const exists = songs.findIndex(x => x.id === song.id);
+    const songIdx = exists >= 0 ? exists : 0;
     if (exists >= 0) songs[exists] = song;
     else {
       songs.unshift(song);
@@ -3384,7 +3869,8 @@ function connectEventStream() {
     }
     justAddedId = song.id;
     renderSongs();
-    if (song.source === 'ui') playIndex(0);
+    if (wasStreamingThis) handoffStreamToPlayer(songIdx, song.id);
+    else if (song.source === 'ui' || wasBufferingThis) playIndex(songIdx);
     else if (selectedIdx === -1) selectInspector(0);
     setTimeout(() => { if (justAddedId === song.id) { justAddedId = null; renderSongs(); } }, 2500);
   });
@@ -3476,6 +3962,7 @@ window.addEventListener('resize', () => {
   if (!isMobileView()) { document.body.dataset.mtab = document.body.dataset.mtab || 'library'; }
   updateScopeFade();
 });
+setMusicModel('ace-flash');
 fetchSongs();
 connectEventStream();
 </script>

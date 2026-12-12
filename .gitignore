@@ -5,10 +5,13 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Compiled shared libraries
+# Compiled shared libraries & HSACO caches
 *.so
+*.hsaco
 
 # Model weights & wheels (downloaded from Hugging Face)
+ACE-Music-V1-Flash
+ACE-Music-V1-Flash/
 YuE2-3B
 YuE2-Vae
 YuE2-3B/
@@ -40,6 +43,9 @@ samples_mp4/
 !docs/samples/*.mp3
 !docs/samples/*.jpg
 
-# Scratch / probe scripts
+# Scratch / probe scripts & local backups
 bench_*.py
 ref_modeling_yue2.py
+*.bak*
+*.pre-*
+T3_ISSUE.md

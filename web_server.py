@@ -11,6 +11,7 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import gc
+import hashlib
 import html as html_lib
 import json
 import os
@@ -33,13 +34,15 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from yue2_v620 import YuE2V620Engine
+from yue2_engine_proc import EngineProcess, EngineWorkerError  # engine runs in a child process (no torch/HIP here)
 
 BASE_DIR = Path(__file__).resolve().parent
 LIB_DIR = BASE_DIR / "library"
 AUDIO_DIR = LIB_DIR / "audio"
 COVERS_DIR = LIB_DIR / "covers"
 UPLOADS_DIR = LIB_DIR / "uploads"
+DOWNLOADS_DIR = LIB_DIR / "downloads"
+DOWNLOAD_ARTIST = (os.environ.get("YUE2_DOWNLOAD_ARTIST") or "YuE2").strip() or "YuE2"
 META_FILE = LIB_DIR / "songs.json"
 SETTINGS_FILE = LIB_DIR / "settings.json"
 USERS_FILE = LIB_DIR / "users.json"
@@ -71,6 +74,7 @@ _DEFAULT_SETTINGS = {
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 COVERS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 WEB_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="YuE2 Studio — ROCm")
@@ -79,12 +83,13 @@ if REPORT_DIR.is_dir():
 app.mount("/audio", StaticFiles(directory=str(AUDIO_DIR)), name="audio")
 app.mount("/covers", StaticFiles(directory=str(COVERS_DIR)), name="covers")
 
-_engine: Optional[YuE2V620Engine] = None
+_engine: Optional[EngineProcess] = None
 _engine_booted = False
 _gpu_lock = threading.Lock()
 _cover_lock = threading.Lock()
 _meta_lock = threading.Lock()
 _settings_lock = threading.Lock()
+_export_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _analyses: dict[str, dict] = {}
 _songs: list[dict] = []
@@ -228,6 +233,30 @@ def _valid_folder_id(fid: Optional[str], workspace_id: str) -> Optional[str]:
         if f.get("id") == fid and f.get("workspace_id") == workspace_id:
             return fid
     return None
+
+
+def _resolve_scope(
+    user_id: Optional[str],
+    workspace_id: Optional[str],
+    folder_id: Optional[str] = None,
+) -> tuple[str, str, Optional[str]]:
+    """Resolve (user_id, workspace_id, folder_id), inferring user_id from workspace_id when omitted."""
+    if workspace_id:
+        ws = next((w for w in _workspaces if w.get("id") == workspace_id), None)
+        if ws is not None:
+            ws_owner = _valid_user_id(ws.get("user_id"))
+            if not user_id:
+                wid = ws["id"]
+                return ws_owner, wid, _valid_folder_id(folder_id, wid)
+            uid = _valid_user_id(user_id)
+            if ws_owner == uid:
+                wid = ws["id"]
+                return uid, wid, _valid_folder_id(folder_id, wid)
+            wid = _valid_workspace_id(None, uid)
+            return uid, wid, _valid_folder_id(folder_id, wid)
+    uid = _valid_user_id(user_id)
+    wid = _valid_workspace_id(workspace_id, uid)
+    return uid, wid, _valid_folder_id(folder_id, wid)
 
 
 def _get_opencode_session() -> str:
@@ -528,10 +557,10 @@ def _call_llm(sys_msg: str, user_msg: str, max_tokens: Optional[int] = None, ses
                         {"role": "user", "content": user_msg},
                     ],
                     "temperature": 0.8,
-                    "max_tokens": toks,
                 }
-                if prov == "openai" and "openai.com" not in effective_url and "openrouter.ai" not in effective_url:
-                    body["chat_template_kwargs"] = {"enable_thinking": False}
+                # No max_tokens and thinking left on: local models (lfm3-vl-2b on resolute) reason before answering.
+                if prov != "openai" or "openai.com" in effective_url or "openrouter.ai" in effective_url:
+                    body["max_tokens"] = toks
                 r = c.post(endpoint, headers=headers, json=body)
                 r.raise_for_status()
                 txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
@@ -827,85 +856,70 @@ def _is_gpu_error(exc: BaseException) -> bool:
 
 
 def _release_engine() -> bool:
-    """Free all of YuE2's VRAM (weights + VAE + allocator cache). Caller must hold _gpu_lock."""
+    """Free all of YuE2's VRAM by stopping the engine worker process. Caller must hold _gpu_lock.
+
+    The engine lives in a child process (yue2_engine_proc.py); when it exits the kernel tears down
+    its whole HIP context, so nothing stays reserved (unlike an in-process del + empty_cache)."""
     global _engine
-    if _engine is None:
+    eng = _engine
+    if eng is None:
         return False
-    import torch
     _engine = None
-    gc.collect()
-    if torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-        except Exception as exc:
-            print(f"[gpu] synchronize during release failed: {exc}", flush=True)
-        try:
-            torch.cuda.empty_cache()
-        except Exception as exc:
-            print(f"[gpu] empty_cache during release failed: {exc}", flush=True)
-        try:
-            vram_gb = torch.cuda.memory_reserved() / 1e9
-            print(f"[yield] released YuE2 engine, VRAM now {vram_gb:.2f} GB reserved", flush=True)
-        except Exception:
-            print("[yield] released YuE2 engine", flush=True)
+    held_gb = eng.vram_bytes() / 1e9
+    rc = eng.close()
+    print(f"[yield] released YuE2 engine (worker pid {eng.pid} exited rc={rc}, freed {held_gb:.2f} GB VRAM)", flush=True)
     _broadcast("engine_state", {"loaded": False})
     return True
 
 
 def _recover_gpu_engine(reason: str) -> tuple[bool, str]:
-    """Drop a poisoned engine, flush HIP/CUDA allocator state, and verify device health.
+    """Drop a poisoned engine after a GPU error. Caller must hold _gpu_lock. Returns (recovered, status_message).
 
-    Caller must hold _gpu_lock. Returns (recovered, status_message).
-    """
+    Stopping the worker process discards its HIP context entirely, so the next job always starts on a
+    fresh one; the web server itself never touches the GPU and cannot be poisoned."""
     global _engine
-    import torch
-
     print(f"[gpu-recovery] resetting engine after GPU error: {reason}", flush=True)
+    eng = _engine
     _engine = None
-    gc.collect()
-
-    recovered = True
-    if torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-        except Exception as sync_exc:
-            print(f"[gpu-recovery] torch.cuda.synchronize failed: {sync_exc}", flush=True)
-        try:
-            torch.cuda.empty_cache()
-        except Exception as cache_exc:
-            print(f"[gpu-recovery] torch.cuda.empty_cache failed: {cache_exc}", flush=True)
-        if hasattr(torch.cuda, "ipc_collect"):
-            try:
-                torch.cuda.ipc_collect()
-            except Exception:
-                pass
-        try:
-            # Verify the HIP context is responsive after cleanup
-            _probe = torch.zeros(1, device="cuda")
-            _ = _probe.item()
-            del _probe
-            torch.cuda.synchronize()
-        except Exception as probe_exc:
-            recovered = False
-            print(f"[gpu-recovery] HIP context still poisoned after reset: {probe_exc}", flush=True)
-
-    _broadcast("engine_state", {"loaded": False, "gpu_reset": True, "recovered": recovered})
-    if recovered:
-        return True, "GPU reset, retry"
-    return False, "GPU reset attempted (HIP context still poisoned — retry or restart server)"
+    if eng is not None:
+        eng.close(timeout=10)
+    _broadcast("engine_state", {"loaded": False, "gpu_reset": True, "recovered": True})
+    return True, "GPU reset, retry"
 
 
-def _ensure_engine():
-    """Lazily (re)load the engine. Caller must hold _gpu_lock."""
+def _drop_dead_engine() -> bool:
+    """Forget an engine worker that exited on its own (crash, OOM kill). Caller must hold _gpu_lock."""
+    global _engine
+    eng = _engine
+    if eng is None or eng.alive():
+        return False
+    _engine = None
+    rc = eng.close(timeout=1)
+    print(f"[yield] engine worker pid {eng.pid} is gone (rc={rc}); marked unloaded", flush=True)
+    _broadcast("engine_state", {"loaded": False})
+    return True
+
+
+def _ensure_engine(model: str = "yue2"):
+    """Lazily (re)start the engine worker for the requested model. Caller must hold _gpu_lock."""
     global _engine, _engine_booted, _engine_needs_reload
+    want = "ace-flash" if model == "ace-flash" else "yue2"
     if _engine_needs_reload:
         _engine_needs_reload = False
         _release_engine()  # pick up a model (e.g. the instrumental LoRA) downloaded mid-job
+    _drop_dead_engine()
+    if _engine is not None and getattr(_engine, "engine_name", "yue2") != want:
+        print(f"[engine] switching model {_engine.engine_name} -> {want}...", flush=True)
+        _release_engine()
     if _engine is None:
-        _engine = YuE2V620Engine(ar_quant="w4")
+        _engine = EngineProcess(ar_quant="w4", engine_name=want)
         _engine_booted = True
-        print(f"[yield] engine reloaded in {_engine.load_seconds:.2f}s", flush=True)
-        _broadcast("engine_state", {"loaded": True})
+        print(
+            f"[yield] {want} engine reloaded in {_engine.load_seconds:.2f}s "
+            f"(worker pid {_engine.pid}, model load {_engine.engine_load_seconds:.2f}s)",
+            flush=True,
+        )
+        _broadcast("engine_state", {"loaded": True, "model": want})
     return _engine
 
 
@@ -949,11 +963,12 @@ async def _lifespan(app_instance: FastAPI):
     _load_workspaces()
     _load_folders()
     _songs = _load_songs()
-    if os.environ.get("YUE2_SKIP_ENGINE_LOAD") == "1":
+    if os.environ.get("YUE2_SKIP_ENGINE_LOAD", "1") != "0":
         _engine_booted = True
+        print("YuE2 engine set to lazy-load on first generation (0 VRAM on startup).", flush=True)
     else:
         print("Loading YuE2-3B + YuE2-Vae on V620 (ar_quant=w4)...", flush=True)
-        _engine = await asyncio.to_thread(YuE2V620Engine, ar_quant="w4")
+        _engine = await asyncio.to_thread(EngineProcess, ar_quant="w4")
         _engine_booted = True
         print(f"Engine ready in {_engine.load_seconds:.2f}s!", flush=True)
     threading.Thread(target=_yield_watcher, daemon=True).start()
@@ -961,19 +976,24 @@ async def _lifespan(app_instance: FastAPI):
         yield
     finally:
         _signal_shutdown()
+        eng = _engine
+        if eng is not None:
+            _engine = None
+            await asyncio.to_thread(eng.close, 5)
 
 
 app.router.lifespan_context = _lifespan
 
 
 class GenerateRequest(BaseModel):
+    model: str = Field(default="yue2")
     title: str = Field(default="")
     style: str = Field(..., min_length=1)
     lyrics: str = Field(default="")
     cot: str = Field(default="full")
     ode_steps: int = Field(default=8, ge=1, le=64)
     ode_method: str = Field(default="midpoint")
-    duration_seconds: Optional[int] = Field(default=None, ge=15, le=360)
+    duration_seconds: Optional[int] = Field(default=None, ge=15, le=600)
     seed: Optional[int] = None
     abc: Optional[str] = None
     cover_prompt: Optional[str] = None
@@ -993,19 +1013,20 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _require_lyrics_unless_instrumental(self):
-        if not self.instrumental and (not self.lyrics or not self.lyrics.strip()):
+        if self.model != "ace-flash" and not self.instrumental and (not self.lyrics or not self.lyrics.strip()):
             raise ValueError("Lyrics cannot be empty unless instrumental=True")
         return self
 
 
 class RemixRequest(BaseModel):
+    model: str = Field(default="yue2")
     style: str = Field(..., min_length=1)
     lyrics: Optional[str] = None
     title: Optional[str] = None
     cot: str = Field(default="full")
     ode_steps: int = Field(default=8, ge=1, le=64)
     ode_method: str = Field(default="midpoint")
-    duration_seconds: Optional[int] = Field(default=None, ge=15, le=360)
+    duration_seconds: Optional[int] = Field(default=None, ge=15, le=600)
     seed: Optional[int] = None
     reuse_abc: bool = Field(default=True)
     strip_chords: bool = Field(default=False)
@@ -1074,6 +1095,7 @@ def _prepare_instrumental_inputs(style: str, lyrics: str) -> tuple[str, str]:
 
 def _enqueue_generation(
     *,
+    model: str = "yue2",
     style: str,
     lyrics: str,
     cot: str,
@@ -1101,11 +1123,11 @@ def _enqueue_generation(
     raw_title = (title or "").strip()
     needs_title = not raw_title or raw_title.lower() in {"untitled", "untitled track"}
     final_title = raw_title if not needs_title else "Untitled Track"
-    uid = _valid_user_id(user_id)
-    wid = _valid_workspace_id(workspace_id, uid)
-    fid = _valid_folder_id(folder_id, wid)
+    uid, wid, fid = _resolve_scope(user_id, workspace_id, folder_id)
+    eff_model = "ace-flash" if model == "ace-flash" else "yue2"
     job = {
         "job_id": job_id,
+        "model": eff_model,
         "title": final_title,
         "style": eff_style,
         "cot": cot,
@@ -1123,6 +1145,7 @@ def _enqueue_generation(
         "elapsed_seconds": 0.0,
         "cover_url": None,
         "cover_prompt": cover_prompt,
+        "stream_chunks": [],
         "song": None,
         "error": None,
     }
@@ -1157,10 +1180,10 @@ def _enqueue_generation(
                 job["detail"] = "Freeing GPU memory..."
                 _broadcast("job_update", {"job": dict(job)})
                 _unload_external_models()
-                if _engine is None:
-                    job["detail"] = "Reloading model into VRAM..."
+                if _engine is None or not _engine.alive() or getattr(_engine, "engine_name", "yue2") != eff_model:
+                    job["detail"] = f"Loading {'ACE-Music V1 Flash' if eff_model == 'ace-flash' else 'YuE2-3B'} into VRAM..."
                     _broadcast("job_update", {"job": dict(job)})
-                    _ensure_engine()
+                    _ensure_engine(eff_model)
                 job["started_at"] = time.time()
 
                 def on_stage(stage: str, pct: int, detail: str):
@@ -1170,13 +1193,29 @@ def _enqueue_generation(
                     job["elapsed_seconds"] = round(time.time() - job["started_at"], 1)
                     _broadcast("job_update", {"job": dict(job)})
 
-                fname = f"yue2_{job_id}.flac"
+                def on_audio_chunk(msg: dict):
+                    chunk = {
+                        "idx": int(msg.get("idx", 0)),
+                        "url": f"/audio/{msg['filename']}",
+                        "duration": float(msg.get("duration", 0.0)),
+                        "committed_seconds": float(msg.get("committed_seconds", 0.0)),
+                        "final": bool(msg.get("final", False)),
+                    }
+                    job["stream_chunks"].append(chunk)
+                    _broadcast("audio_chunk", {"job_id": job_id, "chunk": chunk})
+
+                fname = f"{'ace_flash' if eff_model == 'ace-flash' else 'yue2'}_{job_id}.flac"
                 out_path = AUDIO_DIR / fname
                 abc_in = abc.strip() if abc and abc.strip() else None
                 if cot == "off":
                     abc_in = None
                 max_sem = int(duration_seconds * 25) if duration_seconds is not None else 9000
-                res = _ensure_engine().generate_song(
+                extra_kw = (
+                    {"on_audio_chunk": on_audio_chunk, "stream_dir": str(AUDIO_DIR), "stream_prefix": f"stream_{job_id}"}
+                    if eff_model == "ace-flash"
+                    else {}
+                )
+                res = _ensure_engine(eff_model).generate_song(
                     style=eff_style,
                     lyrics=eff_lyrics,
                     cot=cot,
@@ -1188,10 +1227,21 @@ def _enqueue_generation(
                     output_path=out_path,
                     on_stage=on_stage,
                     instrumental=instrumental,
+                    **extra_kw,
                 )
+                if job["stream_chunks"]:
+                    def _cleanup_streams(jid=job_id):
+                        time.sleep(90)
+                        for p in AUDIO_DIR.glob(f"stream_{jid}_*.wav"):
+                            try:
+                                p.unlink()
+                            except OSError:
+                                pass
+                    threading.Thread(target=_cleanup_streams, daemon=True).start()
                 t = res["timing"]
                 song = {
                     "id": job_id,
+                    "model": eff_model,
                     "title": cover_shared.get("title") or final_title,
                     "user_id": uid,
                     "workspace_id": wid,
@@ -1234,7 +1284,8 @@ def _enqueue_generation(
                 tb = traceback.format_exc()
                 print(f"[job:{job_id}] generation failed at stage={job.get('stage')}:\n{tb}", flush=True)
                 job["elapsed_seconds"] = round(time.time() - job["started_at"], 1)
-                if _is_gpu_error(exc):
+                _drop_dead_engine()  # worker died mid-job: report unloaded, restart on next job
+                if _is_gpu_error(exc) or getattr(exc, "gpu_error", False):
                     print(
                         "[gpu-error] For synchronous kernel attribution, repro with: "
                         "AMD_SERIALIZE_KERNEL=3 TORCH_USE_HIP_DSA=1 python web_server.py",
@@ -1555,7 +1606,7 @@ def update_song(song_id: str, req: SongUpdate):
                     s["workspace_id"] = _valid_workspace_id(None, uid)
                     s["folder_id"] = None
             if req.workspace_id is not None:
-                uid = s.get("user_id") or DEFAULT_USER_ID
+                uid = s.get("user_id") if req.user_id is not None else None
                 wid = _valid_workspace_id(req.workspace_id, uid)
                 s["workspace_id"] = wid
                 # Adopt the workspace owner's user automatically.
@@ -2021,6 +2072,18 @@ MODEL_SPECS: dict[str, dict] = {
             {"repo": "m-a-p/MERT-v2-FullSong", "dir": "MERT-v2-FullSong", "check": "model.safetensors"},
         ],
     },
+    "ace_flash": {
+        "label": "ACE-Music V1 Flash",
+        "feature": "ACE-Music V1 Flash generation (Looped Qwen3.5 + 2B DiT + EAR-VAE2)",
+        "license": "ACE Music Community License",
+        "needs_flamingo_venv": False,
+        "parts": [{
+            "repo": "ACE-Music/ACE-Music-V1-Flash",
+            "dir": "ACE-Music-V1-Flash",
+            "check": "lm/model.safetensors",
+            "allow": ["config.json", "lm/*", "lm/loop/*", "dit/*", "dit/tokenizer/*", "decoder/*"],
+        }],
+    },
     "parakeet": {
         "label": "Parakeet TDT 0.6B v3",
         "feature": "Lyrics extraction",
@@ -2206,13 +2269,18 @@ def download_model(key: str):
 
 @app.get("/api/health")
 def health():
-    import torch
+    eng = _engine
+    loaded = eng is not None and eng.alive()
+    vram_gb = round(eng.vram_bytes() / 1e9, 2) if loaded else 0
     return {
         "ready": True,
-        "engine_loaded": _engine is not None,
+        "engine_loaded": loaded,
+        "loaded_model": getattr(eng, "engine_name", None) if loaded else None,
         "gpu": "AMD Radeon PRO V620 (gfx1030, 32GB)",
-        "vram_gb": round(torch.cuda.memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0,
+        "vram_gb": vram_gb,
         "busy": _gpu_lock.locked(),
+        "ace_flash_available": _model_ready("ace_flash"),
+        "yue2_available": (BASE_DIR / "YuE2-3B" / "config.json").is_file(),
         "inst_lora_available": _model_ready("inst_lora"),
         "music_flamingo_available": _model_ready("music_flamingo"),
         "sheetsage2_available": _model_ready("sheetsage2"),
@@ -2220,9 +2288,120 @@ def health():
     }
 
 
+@app.post("/api/engine/unload")
+def unload_engine():
+    """Stop the YuE2 engine worker now (frees all of its VRAM). 409 while a job holds the GPU."""
+    if not _gpu_lock.acquire(blocking=False):
+        raise HTTPException(409, "GPU is busy with a generation or analysis job")
+    try:
+        freed = _release_engine()
+    finally:
+        _gpu_lock.release()
+    return {"ok": True, "unloaded": freed}
+
+
 @app.get("/api/songs")
 def list_songs():
     return {"songs": _songs}
+
+
+def _resolve_cover_path(song: dict) -> Optional[Path]:
+    cover_url = song.get("cover_url")
+    if not cover_url:
+        return None
+    cname = Path(urlparse(str(cover_url)).path).name
+    if not cname:
+        return None
+    cpath = COVERS_DIR / cname
+    return cpath if cpath.is_file() else None
+
+
+def _run_ffmpeg_export(
+    fpath: Path,
+    tmp_path: Path,
+    ext: str,
+    title: str,
+    artist: str,
+    cover_path: Optional[Path],
+) -> None:
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(fpath)]
+    if cover_path is not None:
+        cmd += ["-i", str(cover_path)]
+    cmd += ["-map", "0:a:0"]
+    if cover_path is not None:
+        cmd += ["-map", "1:v:0"]
+    if ext == "flac":
+        cmd += ["-c:a", "copy"]
+    else:
+        cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3", "-write_id3v1", "1"]
+    if cover_path is not None:
+        cmd += [
+            "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "2",
+            "-metadata:s:v", "title=Album cover",
+            "-metadata:s:v", "comment=Cover (front)",
+            "-disposition:v", "attached_pic",
+        ]
+    cmd += [
+        "-metadata", f"title={title}",
+        "-metadata", f"artist={artist}",
+        str(tmp_path),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def _build_tagged_download(song: dict, fpath: Path, fmt: str) -> Path:
+    ext = "flac" if fmt == "flac" else "mp3"
+    title = re.sub(r"[\r\n\x00]+", " ", (song.get("title") or "Untitled")).strip() or "Untitled"
+    artist = DOWNLOAD_ARTIST
+    cover_path = _resolve_cover_path(song)
+
+    ast = fpath.stat()
+    cst = cover_path.stat() if cover_path is not None else None
+    key_payload = json.dumps(
+        [
+            "v1",
+            ext,
+            fpath.name,
+            ast.st_mtime_ns,
+            ast.st_size,
+            cover_path.name if cover_path else "",
+            cst.st_mtime_ns if cst else 0,
+            cst.st_size if cst else 0,
+            title,
+            artist,
+        ],
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(key_payload).hexdigest()[:16]
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(song.get("id") or "song"))
+    out_path = DOWNLOADS_DIR / f"{safe_id}_{digest}.{ext}"
+    if out_path.is_file():
+        return out_path
+
+    with _export_lock:
+        if out_path.is_file():
+            return out_path
+        tmp_path = DOWNLOADS_DIR / f".{out_path.stem}.{uuid.uuid4().hex[:6]}.{ext}"
+        try:
+            try:
+                _run_ffmpeg_export(fpath, tmp_path, ext, title, artist, cover_path)
+            except subprocess.CalledProcessError as exc:
+                if cover_path is not None:
+                    print(
+                        f"[download] cover embed failed for {song.get('id')} ({exc.stderr.strip() or exc}); retrying without cover",
+                        flush=True,
+                    )
+                    tmp_path.unlink(missing_ok=True)
+                    _run_ffmpeg_export(fpath, tmp_path, ext, title, artist, None)
+                else:
+                    raise
+            os.replace(tmp_path, out_path)
+            for stale in DOWNLOADS_DIR.glob(f"{safe_id}_*.{ext}"):
+                if stale != out_path:
+                    stale.unlink(missing_ok=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return out_path
 
 
 @app.get("/api/songs/{song_id}/download")
@@ -2234,21 +2413,18 @@ def download_song(song_id: str, format: str = "mp3"):
     if not fpath.is_file():
         raise HTTPException(404, "Audio file missing")
     safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (found.get("title") or "song")).strip(" .") or "song"
-    if (format or "mp3").lower() == "flac":
-        return FileResponse(fpath, filename=f"{safe_title}.flac", media_type="audio/flac")
-    mp3_path = fpath.with_suffix(".mp3")
+    fmt = "flac" if (format or "mp3").lower() == "flac" else "mp3"
+    media_type = "audio/flac" if fmt == "flac" else "audio/mpeg"
     try:
-        if not mp3_path.is_file() or mp3_path.stat().st_mtime < fpath.stat().st_mtime:
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", str(fpath),
-                 "-codec:a", "libmp3lame", "-b:a", "320k", str(mp3_path)],
-                check=True,
-            )
+        out_path = _build_tagged_download(found, fpath, fmt)
     except FileNotFoundError:
+        if fmt == "flac":
+            return FileResponse(fpath, filename=f"{safe_title}.flac", media_type=media_type)
         raise HTTPException(500, "ffmpeg not found for MP3 transcoding")
     except subprocess.CalledProcessError as exc:
-        raise HTTPException(500, f"MP3 transcode failed: {exc}")
-    return FileResponse(mp3_path, filename=f"{safe_title}.mp3", media_type="audio/mpeg")
+        err = (exc.stderr or "").strip() or str(exc)
+        raise HTTPException(500, f"{fmt.upper()} export failed: {err}")
+    return FileResponse(out_path, filename=f"{safe_title}.{fmt}", media_type=media_type)
 
 
 @app.delete("/api/songs/{song_id}")
@@ -2293,6 +2469,7 @@ def generate(req: GenerateRequest):
         raise HTTPException(503, "Engine is still loading")
     seed = req.seed if req.seed is not None else random.randint(1, 2_000_000)
     job_id = _enqueue_generation(
+        model=req.model,
         style=req.style.strip(),
         lyrics=req.lyrics.strip(),
         cot=req.cot,
@@ -2335,6 +2512,7 @@ def remix_song(song_id: str, req: RemixRequest):
     title = (req.title or "").strip() or f"{src.get('title') or 'Untitled'} (Remix)"
     seed = req.seed if req.seed is not None else random.randint(1, 2_000_000)
     job_id = _enqueue_generation(
+        model=req.model,
         style=req.style.strip(),
         lyrics=lyrics,
         cot=req.cot,
@@ -2347,8 +2525,8 @@ def remix_song(song_id: str, req: RemixRequest):
         cover_prompt=req.cover_prompt,
         generate_cover=req.generate_cover,
         source="remix",
-        user_id=req.user_id if req.user_id is not None else src.get("user_id"),
-        workspace_id=req.workspace_id if req.workspace_id is not None else src.get("workspace_id"),
+        user_id=req.user_id if req.user_id is not None else (None if req.workspace_id is not None else src.get("user_id")),
+        workspace_id=req.workspace_id if req.workspace_id is not None else (None if req.user_id is not None else src.get("workspace_id")),
         folder_id=req.folder_id if req.folder_id is not None else src.get("folder_id"),
         remixed_from=song_id,
         instrumental=req.instrumental,
